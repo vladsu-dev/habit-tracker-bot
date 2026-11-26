@@ -225,3 +225,49 @@ def test_logout_closes_session_even_after_edit_prompt_expires():
     tracker.inputs[19] = Input("name", monotonic() - 1)
     tracker.handle_message(message("/logout"))
     assert tracker.get_token(19) is None
+
+
+def test_create_reuses_form_key_when_first_response_is_lost():
+    submitted = []
+
+    def handle(request):
+        submitted.append(request.headers.get("Idempotency-Key"))
+        if len(submitted) == 1:
+            raise httpx.ReadTimeout("test timeout", request=request)
+        return httpx.Response(201, json={})
+
+    tracker, _ = setup(handle)
+    tracker.sessions[19] = ("token", monotonic() + 60)
+    for _ in range(2):
+        tracker.handle_action(19, "add")
+        tracker.handle_message(message("Читать"))
+        tracker.handle_message(message("3"))
+        if len(submitted) == 1:
+            tracker.handle_message(message("3"))
+    assert submitted[0] and submitted[0] == submitted[1]
+    assert submitted[2] != submitted[0]
+
+
+def test_save_day_mark_even_if_callback_acknowledgement_times_out():
+    from requests.exceptions import Timeout
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={})
+
+    tracker, bot = setup(handle)
+    tracker.sessions[19] = ("token", monotonic() + 60)
+    bot.answer_callback_query.side_effect = Timeout()
+    tracker.handle_callback(
+        SimpleNamespace(
+            id="callback",
+            message=message(""),
+            from_user=SimpleNamespace(id=19),
+            data="mark:28:2026-11-26:1",
+        )
+    )
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("PUT", "/habits/28/marks/2026-11-26")
+    ]
