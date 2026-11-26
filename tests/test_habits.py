@@ -151,3 +151,52 @@ def test_create_habit_with_default_target(client):
     assert response.status_code == 201
     assert response.json()["target"] == 21
     assert client.get("/habits").json()["habits"][0]["target"] == 21
+
+
+def test_create_retry_from_same_form_is_scoped_to_user(client):
+    from uuid import uuid4
+
+    request_headers = {"Idempotency-Key": str(uuid4())}
+    payload = {"name": "Читать", "target": 3}
+
+    def submit(_):
+        response = client.post("/habits", json=payload, headers=request_headers)
+        assert response.is_success
+        return response.json()["id"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        habit_ids = list(pool.map(submit, range(4)))
+    assert len(set(habit_ids)) == 1
+    assert len(client.get("/habits").json()["habits"]) == 1
+    changed = client.post(
+        "/habits", json={**payload, "target": 4}, headers=request_headers
+    )
+    assert changed.status_code == 409
+    other = client.post(
+        "/habits", json=payload, headers={**request_headers, "owner": "2"}
+    )
+    assert other.status_code == 201
+    assert other.json()["id"] != habit_ids[0]
+    assert client.post("/habits", json=payload).json()["id"] != habit_ids[0]
+
+
+def test_settings_reject_overlong_timezone_before_lookup(client):
+    response = client.patch("/settings", json={"timezone": "Z" * 500})
+    assert response.status_code == 422
+
+
+def test_openapi_describes_daily_list_and_optional_day_mark(client):
+    spec = client.get("/openapi.json").json()
+    response = spec["paths"]["/habits"]["get"]["responses"]["200"]
+    schemas = spec["components"]["schemas"]
+    listing = schemas[
+        response["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
+    ]
+    assert listing["properties"]["date"]["format"] == "date"
+    habit_ref = listing["properties"]["habits"]["items"]["$ref"]
+    habit = schemas[habit_ref.split("/")[-1]]
+    assert {"id", "name", "target", "count", "completed"} == set(habit["required"])
+    assert {item["type"] for item in habit["properties"]["completed"]["anyOf"]} == {
+        "boolean",
+        "null",
+    }
