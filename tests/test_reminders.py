@@ -1,13 +1,15 @@
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
+from secrets import randbelow
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, delete, select, text
+from sqlalchemy.orm import Session, sessionmaker
+from telebot.apihelper import ApiTelegramException
 
 from app import reminders
 from app.accounts import User
-from app.database import Base
+from app.database import Base, engine
 from app.habits.models import Habit
 
 
@@ -56,3 +58,84 @@ def test_one_invalid_timezone_does_not_stop_delivery_to_others(
     reminders.run_delivery_cycle(gateway)
     gateway.send_message.assert_called_once()
     assert gateway.send_message.call_args.args[0] == 102
+
+
+def test_telegram_retry_delay_survives_local_midnight(create_session):
+    gateway = Mock()
+    limited = ApiTelegramException(
+        "sendMessage",
+        None,
+        {
+            "error_code": 429,
+            "description": "Too Many Requests",
+            "parameters": {"retry_after": 600},
+        },
+    )
+    gateway.send_message.side_effect = [limited, None]
+    # Локальная полночь наступает через одну минуту после первой попытки
+    first_attempt = datetime(2026, 1, 1, 20, 59, tzinfo=UTC)
+    with create_session() as session:
+        create_recipient(session, 1, "Europe/Moscow")
+        reminders.send_daily_reminder(session, 1, gateway, first_attempt)
+    with create_session() as session:
+        reminders.send_daily_reminder(
+            session, 1, gateway, first_attempt + timedelta(minutes=1)
+        )
+    assert gateway.send_message.call_count == 1
+    with create_session() as session:
+        reminders.send_daily_reminder(
+            session, 1, gateway, first_attempt + timedelta(minutes=10)
+        )
+        reminders.send_daily_reminder(
+            session, 1, gateway, first_attempt + timedelta(minutes=11)
+        )
+    assert gateway.send_message.call_count == 2
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql", reason="Проверка блокировки PostgreSQL"
+)
+def test_locked_recipient_does_not_hold_up_other_deliveries():
+    gateway = Mock()
+    telegram_id = 10**12 + randbelow(10**12)
+    now = datetime.now(UTC)
+    committed_user_ids = []
+    try:
+        with Session(engine) as session:
+            users = [
+                User(
+                    telegram_id=telegram_id + offset,
+                    password_hash="test",
+                    reminder_time=time(0),
+                )
+                for offset in range(2)
+            ]
+            session.add_all(users)
+            session.flush()
+            user_ids = [user.id for user in users]
+            session.add_all(
+                [
+                    Habit(user_id=user_id, name="Чтение", target=1)
+                    for user_id in user_ids
+                ]
+            )
+            session.commit()
+            committed_user_ids = user_ids
+        with Session(engine) as busy_session:
+            busy_session.scalar(
+                select(User).where(User.id == user_ids[0]).with_for_update()
+            )
+            with Session(engine) as worker:
+                # Тайм-аут превращает ожидание чужой транзакции в быстрое падение теста
+                worker.execute(text("SET LOCAL lock_timeout = '300ms'"))
+                for user_id in user_ids:
+                    reminders.send_daily_reminder(worker, user_id, gateway, now)
+        gateway.send_message.assert_called_once()
+        assert gateway.send_message.call_args.args[0] == telegram_id + 1
+        with Session(engine) as worker:
+            reminders.send_daily_reminder(worker, user_ids[0], gateway, now)
+        assert gateway.send_message.call_count == 2
+    finally:
+        with Session(engine) as session:
+            session.execute(delete(User).where(User.id.in_(committed_user_ids)))
+            session.commit()
