@@ -1,3 +1,4 @@
+from datetime import date as CalendarDate
 from typing import Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -48,7 +49,7 @@ class MarkInput(Input):
 
 
 class SettingsPatch(Patch):
-    timezone: str | None = None
+    timezone: Annotated[str, Field(min_length=1, max_length=64)] | None = None
     reminder_time: (
         Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")] | None
     ) = None
@@ -64,3 +65,21 @@ class SettingsPatch(Patch):
                     "Укажите часовой пояс IANA, например Europe/Moscow"
                 ) from exc
         return value
+
+
+class HabitStatus(BaseModel):
+    id: int
+    name: str
+    target: int
+    count: int
+    completed: bool | None
+
+
+class HabitList(BaseModel):
+    date: CalendarDate
+    habits: list[HabitStatus]
+
+
+class ReminderSettings(BaseModel):
+    timezone: str
+    reminder_time: str
