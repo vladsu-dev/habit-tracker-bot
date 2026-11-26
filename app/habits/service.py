@@ -1,8 +1,10 @@
 from datetime import date, datetime, time
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounts import User
@@ -74,10 +76,28 @@ def lock_habit(session: Session, user: User, habit_id: int) -> Habit:
     return habit
 
 
-def create_habit(data: HabitCreate, session: Session, user: User):
-    habit = Habit(user_id=user.id, **data.model_dump())
+def create_habit(
+    data: HabitCreate, session: Session, user: User, creation_key: UUID | None = None
+):
+    habit = Habit(user_id=user.id, creation_key=creation_key, **data.model_dump())
     session.add(habit)
-    session.flush()
+    try:
+        session.flush()
+    except IntegrityError:
+        session.rollback()
+        if creation_key is None:
+            raise
+        habit = session.scalar(
+            select(Habit).where(
+                Habit.user_id == user.id, Habit.creation_key == creation_key
+            )
+        )
+        if habit is None:
+            raise
+        if (habit.name, habit.target) != (data.name, data.target):
+            raise HTTPException(
+                409, "Эта форма уже использована. Откройте новую."
+            ) from None
     result = list_habit_rows(session, user, get_local_day(user), habit.id)[0]
     session.commit()
     return result
