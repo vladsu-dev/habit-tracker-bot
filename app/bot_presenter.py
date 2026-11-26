@@ -5,6 +5,7 @@ from datetime import date
 from functools import partial
 from secrets import token_hex
 from time import monotonic
+from uuid import uuid4
 
 import httpx
 import telebot
@@ -60,14 +61,16 @@ class HabitPresenter:
                 [("Удалить", f"confirm:{pending.prompt_key}"), ("Отмена", "menu")]
             )
         elif action == "target" and not habit_id:
-            pending.prompt_key = token_hex(4)
+            pending.prompt_key = uuid4().hex
             markup = build_keyboard(
                 [("Выбрать 21 раз", f"default:{pending.prompt_key}")]
             )
         self.inputs[user] = pending
         self.send(user, text, markup)
 
-    def request_api(self, user, method, path, payload=None, *, auth=False):
+    def request_api(
+        self, user, method, path, payload=None, *, auth=False, creation_key=None
+    ):
         if auth:
             headers = {"X-Bot-Key": self.service_key}
         else:
@@ -80,6 +83,8 @@ class HabitPresenter:
                 )
                 return None
             headers = {"Authorization": f"Bearer {token}"}
+        if creation_key:
+            headers["Idempotency-Key"] = creation_key
         try:
             response = self.client.request(method, path, headers=headers, json=payload)
         except httpx.RequestError:
@@ -345,6 +350,7 @@ class HabitPresenter:
             "PATCH" if habit_id else "POST",
             f"/habits/{habit_id}" if habit_id else "/habits",
             {"name": pending.name, "target": target},
+            creation_key=pending.prompt_key if not habit_id else None,
         )
         if result is not None:
             self.inputs.pop(user, None)
@@ -359,7 +365,8 @@ class HabitPresenter:
             return
         try:
             self.bot.answer_callback_query(query.id)
-        except telebot.apihelper.ApiTelegramException:
+        except (telebot.apihelper.ApiException, RequestException):
+            # Acknowledgement only dismisses the spinner on the user's device.
             pass
         self.handle_action(query.from_user.id, query.data or "")
 
