@@ -124,32 +124,34 @@ class HabitPresenter:
             return
         render_habit_list(partial(self.send, user), result, page, include_completed)
 
+    def handle_form_button(self, user, data):
+        button, prompt_key = data.split(":", 1)
+        pending = self.inputs.get(user)
+        if (
+            not self.get_token(user)
+            or pending is None
+            or pending.expires <= monotonic()
+            or not prompt_key
+            or pending.prompt_key != prompt_key
+            or pending.action != {"default": "target", "confirm": "delete"}[button]
+        ):
+            self.send(
+                user,
+                "Эта кнопка устарела.",
+                build_main_menu() if self.get_token(user) else build_login_menu(),
+            )
+            return
+        if button == "default":
+            self.save_habit(user, pending, 21)
+        elif (
+            self.request_api(user, "DELETE", f"/habits/{pending.habit_id}") is not None
+        ):
+            self.inputs.pop(user, None)
+            self.send(user, "Привычка удалена.", build_main_menu())
+
     def handle_action(self, user, data):
         if data.startswith(("default:", "confirm:")):
-            button, prompt_key = data.split(":", 1)
-            pending = self.inputs.get(user)
-            if (
-                not self.get_token(user)
-                or pending is None
-                or pending.expires <= monotonic()
-                or not prompt_key
-                or pending.prompt_key != prompt_key
-                or pending.action != {"default": "target", "confirm": "delete"}[button]
-            ):
-                self.send(
-                    user,
-                    "Эта кнопка устарела.",
-                    build_main_menu() if self.get_token(user) else build_login_menu(),
-                )
-                return
-            if button == "default":
-                self.save_habit(user, pending, 21)
-            elif (
-                self.request_api(user, "DELETE", f"/habits/{pending.habit_id}")
-                is not None
-            ):
-                self.inputs.pop(user, None)
-                self.send(user, "Привычка удалена.", build_main_menu())
+            self.handle_form_button(user, data)
             return
         self.inputs.pop(user, None)
         if data in {"register", "login"} and not self.get_token(user):
@@ -238,6 +240,28 @@ class HabitPresenter:
         else:
             self.send(user, "Меню трекера привычек", build_main_menu())
 
+    def authenticate_user(self, user, pending, value):
+        if not 8 <= len(value) <= 128:
+            self.send(
+                user,
+                "Нужно от 8 до 128 символов. Попробуйте ещё раз или отправьте /cancel.",
+            )
+            return
+        self.inputs.pop(user, None)
+        result = self.request_api(
+            user,
+            "POST",
+            f"/auth/{pending.action}",
+            {"telegram_id": user, "password": value},
+            auth=True,
+        )
+        if result is not None:
+            self.sessions[user] = (
+                result["access_token"],
+                monotonic() + SESSION_TTL,
+            )
+            self.send(user, "Вы вошли в трекер привычек.", build_main_menu())
+
     def handle_message(self, message):
         if (
             message.chat.type != "private"
@@ -284,26 +308,7 @@ class HabitPresenter:
             )
             return
         if secret:
-            if not 8 <= len(value) <= 128:
-                self.send(
-                    user,
-                    "Нужно от 8 до 128 символов. Попробуйте ещё раз или отправьте /cancel.",
-                )
-                return
-            self.inputs.pop(user, None)
-            result = self.request_api(
-                user,
-                "POST",
-                f"/auth/{pending.action}",
-                {"telegram_id": user, "password": value},
-                auth=True,
-            )
-            if result is not None:
-                self.sessions[user] = (
-                    result["access_token"],
-                    monotonic() + SESSION_TTL,
-                )
-                self.send(user, "Вы вошли в трекер привычек.", build_main_menu())
+            self.authenticate_user(user, pending, value)
             return
         if not pending or not self.get_token(user):
             self.handle_action(user, "menu")
@@ -366,7 +371,7 @@ class HabitPresenter:
         try:
             self.bot.answer_callback_query(query.id)
         except (telebot.apihelper.ApiException, RequestException):
-            # Acknowledgement only dismisses the spinner on the user's device.
+            # Подтверждение убирает индикатор ожидания, само нажатие уже получено
             pass
         self.handle_action(query.from_user.id, query.data or "")
 
