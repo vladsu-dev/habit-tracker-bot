@@ -32,7 +32,10 @@ class ReminderDelivery(Base):
 def send_daily_reminder(
     session: Session, user_id: int, bot: TeleBot, now: datetime
 ) -> None:
-    user = session.scalar(select(User).where(User.id == user_id).with_for_update())
+    # Занятый профиль обработает владелец блокировки или следующий цикл
+    user = session.scalar(
+        select(User).where(User.id == user_id).with_for_update(skip_locked=True)
+    )
     if user is None:
         return
     local_now = now.astimezone(ZoneInfo(user.timezone))
@@ -41,7 +44,15 @@ def send_daily_reminder(
     day = local_now.date()
     delivery = session.get(ReminderDelivery, (user.id, day))
     timestamp = int(now.timestamp())
-    if delivery and (delivery.finished or delivery.retry_after > timestamp):
+    if delivery and delivery.finished:
+        return
+    # Срок Telegram действует и после смены локальной даты или часового пояса
+    active_delay = select(ReminderDelivery.user_id).where(
+        ReminderDelivery.user_id == user.id,
+        ReminderDelivery.finished.is_(False),
+        ReminderDelivery.retry_after > timestamp,
+    )
+    if session.scalar(select(active_delay.exists())):
         return
     daily_habits = list_habit_rows(session, user, day)
     pending = [habit for habit in daily_habits if habit["completed"] is None]
