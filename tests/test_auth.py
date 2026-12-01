@@ -94,3 +94,50 @@ def test_simultaneous_attempts_lock_and_unlock(service, monkeypatch):
         deadline = db.scalar(select(User.locked_until))
     monkeypatch.setattr(auth.time, "time", lambda: deadline)
     assert client.post("/auth/login", json=ACCOUNT, headers=KEY).status_code == 200
+
+
+def test_bot_logout_by_telegram_is_scoped_and_idempotent(service):
+    client, engine = service
+    first_id = ACCOUNT["telegram_id"]
+    other_account = {**ACCOUNT, "telegram_id": first_id + 1}
+    for account in (ACCOUNT, other_account):
+        response = client.post("/auth/register", json=account, headers=KEY)
+        assert response.status_code == 201
+
+    path = "/auth/logout-by-telegram"
+    payload = {"telegram_id": first_id}
+    for headers in ({}, {"X-Bot-Key": "invalid"}):
+        assert client.post(path, json=payload, headers=headers).status_code == 403
+    with Session(engine) as db:
+        assert db.scalar(select(User.token_digest).where(User.telegram_id == first_id))
+
+    for telegram_id in (first_id, first_id, first_id + 2):
+        response = client.post(path, json={"telegram_id": telegram_id}, headers=KEY)
+        assert response.status_code == 204
+        assert response.content == b""
+    with Session(engine) as db:
+        first, other = db.scalars(select(User).order_by(User.telegram_id)).all()
+        assert first.token_digest is None and first.token_expires_at is None
+        assert other.token_digest and other.token_expires_at
+
+
+def test_bot_restart_revokes_all_sessions_and_allows_fresh_login(service):
+    client, engine = service
+    accounts = [ACCOUNT, {**ACCOUNT, "telegram_id": ACCOUNT["telegram_id"] + 1}]
+    tokens = [
+        client.post("/auth/register", json=account, headers=KEY).json()["access_token"]
+        for account in accounts
+    ]
+    path = "/auth/reset-bot-sessions"
+    for headers in ({}, {"X-Bot-Key": "invalid"}):
+        assert client.post(path, headers=headers).status_code == 403
+    with Session(engine) as db:
+        assert all(db.scalars(select(User.token_digest)))
+    for _ in range(2):
+        assert client.post(path, headers=KEY).status_code == 204
+    with Session(engine) as db:
+        assert all(user.token_expires_at is None for user in db.scalars(select(User)))
+    for account, token in zip(accounts, tokens, strict=True):
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.post("/auth/logout", headers=headers).status_code == 401
+        assert client.post("/auth/login", json=account, headers=KEY).status_code == 200
