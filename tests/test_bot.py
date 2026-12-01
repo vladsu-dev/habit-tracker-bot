@@ -173,7 +173,8 @@ def test_settings_and_confirmed_deletion():
     assert requests[-1].url.path == "/habits/28"
 
 
-def test_private_polling_entrypoint(monkeypatch):
+@pytest.mark.parametrize("first_status", [204, 503])
+def test_private_polling_entrypoint(monkeypatch, first_status):
     from app import bot as entrypoint
 
     telegram = Mock()
@@ -183,12 +184,34 @@ def test_private_polling_entrypoint(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy")
     monkeypatch.setenv("BOT_SERVICE_KEY", "service")
     monkeypatch.setenv("API_URL", "http://api")
+    attempts = []
+
+    def reset(request):
+        telegram.infinity_polling.assert_not_called()
+        assert request.method == "POST"
+        assert request.url.path == "/auth/reset-bot-sessions"
+        assert request.headers["X-Bot-Key"] == "service"
+        assert not request.content
+        attempts.append(request)
+        return httpx.Response(first_status if len(attempts) == 1 else 204)
+
+    make_client = httpx.Client
+    monkeypatch.setattr(
+        entrypoint.httpx,
+        "Client",
+        lambda **kwargs: make_client(transport=httpx.MockTransport(reset), **kwargs),
+    )
+    if first_status != 204:
+        with pytest.raises(httpx.HTTPStatusError):
+            entrypoint.run_bot()
+        telegram.infinity_polling.assert_not_called()
     entrypoint.run_bot()
-    build_bot.assert_called_once_with("dummy", threaded=False)
+    assert len(attempts) == (1 if first_status == 204 else 2)
+    build_bot.assert_called_with("dummy", threaded=False)
     telegram.register_callback_query_handler.assert_called_once()
     telegram.register_message_handler.assert_called_once()
     telegram.infinity_polling.assert_called_once_with(
-        skip_pending=True, allowed_updates=["message", "callback_query"]
+        skip_pending=False, allowed_updates=["message", "callback_query"]
     )
 
 
@@ -271,3 +294,100 @@ def test_save_day_mark_even_if_callback_acknowledgement_times_out():
     assert [(request.method, request.url.path) for request in requests] == [
         ("PUT", "/habits/28/marks/2026-11-26")
     ]
+
+
+@pytest.mark.parametrize("initial", ["login", "register"])
+@pytest.mark.parametrize("command", ["/login", "/register", "/register@tracker_bot"])
+def test_commands_restart_password_prompt(initial, command):
+    tracker, bot = setup(lambda _: pytest.fail("command submitted to the API"))
+    bot.user.username = "Tracker_Bot"
+    tracker.handle_action(19, initial)
+    tracker.handle_message(message(command))
+    assert tracker.inputs[19].action == command[1:].split("@")[0]
+    assert "Введите отдельный пароль" in bot.send_message.call_args.args[1]
+
+
+@pytest.mark.parametrize(
+    "command", ["/unrecognized", "/login password", "/logout@elsewhere"]
+)
+def test_unrecognized_or_misdirected_commands_are_not_credentials(command):
+    tracker, bot = setup(lambda _: pytest.fail("unexpected API request"))
+    bot.user.username = "Tracker_Bot"
+    tracker.handle_action(19, "register")
+    tracker.handle_message(message(command))
+    assert tracker.inputs[19].action == "register"
+    assert command not in str(bot.send_message.call_args_list)
+
+
+def test_logout_after_restart_uses_trusted_telegram_identity():
+    def handle(request):
+        assert request.method == "POST"
+        assert request.url.path == "/auth/logout-by-telegram"
+        assert request.headers["X-Bot-Key"] == "service-key"
+        assert "Authorization" not in request.headers
+        assert json.loads(request.content) == {"telegram_id": 19}
+        return httpx.Response(204)
+
+    tracker, bot = setup(handle)
+    tracker.handle_message(message("/logout"))
+    assert "Вы вышли" in bot.send_message.call_args.args[1]
+
+
+@pytest.mark.parametrize("deletion_fails", [False, True])
+@pytest.mark.parametrize(
+    "value", ["queued-password", "/lostpass", "/lost!pass", "//lostpass"]
+)
+def test_restarted_bot_handles_possible_password(deletion_fails, value):
+    from requests.exceptions import Timeout
+
+    tracker, bot = setup(lambda _: pytest.fail("unexpected API request"))
+    if deletion_fails:
+        bot.delete_message.side_effect = Timeout()
+    tracker.handle_message(message(value))
+    bot.delete_message.assert_called_once_with(19, 2)
+    replies = str(bot.send_message.call_args_list)
+    assert value not in replies
+    assert ("вручную" in replies) == deletion_fails
+    assert (
+        bot.send_message.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data
+        == "login"
+    )
+
+
+def test_restarted_bot_answers_queued_mark_with_login_prompt():
+    tracker, bot = setup(lambda _: pytest.fail("unexpected API request"))
+    tracker.handle_callback(
+        SimpleNamespace(
+            id="queued-mark",
+            message=message(""),
+            from_user=SimpleNamespace(id=19),
+            data="mark:28:2026-11-26:1",
+        )
+    )
+    bot.answer_callback_query.assert_called_once_with("queued-mark")
+    assert "Войдите" in bot.send_message.call_args.args[1]
+
+
+@pytest.mark.parametrize("action", ["register", "login"])
+@pytest.mark.parametrize("password", ["/register", "//existing", "/" * 128])
+def test_escaped_slash_password(action, password):
+    def handle(request):
+        assert request.url.path == f"/auth/{action}"
+        assert json.loads(request.content)["password"] == password
+        return httpx.Response(200, json={"access_token": "logged-in"})
+
+    tracker, bot = setup(handle)
+    tracker.handle_action(19, action)
+    assert "ещё один /" in bot.send_message.call_args.args[1]
+    tracker.handle_message(message("/" + password))
+    assert tracker.get_token(19) == "logged-in"
+    bot.delete_message.assert_called_once_with(19, 2)
+
+
+def test_habit_name_can_start_with_slash():
+    tracker, _ = setup(lambda _: pytest.fail("unexpected API request"))
+    tracker.sessions[19] = ("token", monotonic() + 60)
+    tracker.handle_action(19, "add")
+    tracker.handle_message(message("/Читать каждый день"))
+    assert tracker.inputs[19].action == "target"
+    assert tracker.inputs[19].name == "/Читать каждый день"
