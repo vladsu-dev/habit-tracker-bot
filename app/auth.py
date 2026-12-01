@@ -24,8 +24,11 @@ LOCK_SECONDS = 15 * 60
 TOKEN_SECONDS = 7 * 24 * 3600
 
 
-class Credentials(BaseModel):
+class TelegramAccount(BaseModel):
     telegram_id: int = Field(gt=0, le=2**63 - 1)
+
+
+class Credentials(TelegramAccount):
     password: SecretStr
 
 
@@ -137,6 +140,33 @@ def logout(
     session.execute(
         update(User)
         .where(User.id == user.id, User.token_digest == user.token_digest)
+        .values(token_digest=None, token_expires_at=None)
+    )
+    session.commit()
+    return Response(status_code=204)
+
+
+@router.post(
+    "/logout-by-telegram", dependencies=[Depends(require_bot_key)], status_code=204
+)
+def logout_by_telegram(account: TelegramAccount, session: DatabaseSession) -> Response:
+    session.execute(
+        update(User)
+        .where(User.telegram_id == account.telegram_id)
+        .values(token_digest=None, token_expires_at=None)
+    )
+    session.commit()
+    return Response(status_code=204)
+
+
+@router.post(
+    "/reset-bot-sessions", dependencies=[Depends(require_bot_key)], status_code=204
+)
+def reset_bot_sessions(session: DatabaseSession) -> Response:
+    # Все токены принадлежат одному боту, который при запуске теряет локальные сессии
+    session.execute(
+        update(User)
+        .where(User.token_digest.is_not(None))
         .values(token_digest=None, token_expires_at=None)
     )
     session.commit()
