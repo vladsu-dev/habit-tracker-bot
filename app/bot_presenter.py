@@ -1,5 +1,6 @@
 """Обработка пользовательских действий в Telegram."""
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from functools import partial
@@ -21,6 +22,18 @@ from app.bot_view import (
 
 SESSION_TTL = 7 * 24 * 60 * 60
 INPUT_TTL = 10 * 60
+COMMANDS = {
+    "/cancel": "menu",
+    "/start": "menu",
+    "/menu": "menu",
+    "/today": "today",
+    "/all": "all",
+    "/add": "add",
+    "/settings": "settings",
+    "/logout": "logout",
+    "/login": "login",
+    "/register": "register",
+}
 
 
 @dataclass
@@ -96,6 +109,8 @@ class HabitPresenter:
             self.sessions.pop(user, None)
             self.inputs.pop(user, None)
             self.send(user, "Сеанс завершён. Войдите снова.", build_login_menu())
+        elif path == "/auth/logout-by-telegram":
+            self.send(user, "Не удалось завершить сеанс. Повторите /logout позже.")
         elif auth:
             message = {
                 401: "Войти не удалось. Проверьте пароль.",
@@ -154,10 +169,26 @@ class HabitPresenter:
             self.handle_form_button(user, data)
             return
         self.inputs.pop(user, None)
-        if data in {"register", "login"} and not self.get_token(user):
+        token = self.get_token(user)
+        if data == "logout":
+            if token:
+                result = self.request_api(user, "POST", "/auth/logout")
+            else:
+                result = self.request_api(
+                    user,
+                    "POST",
+                    "/auth/logout-by-telegram",
+                    {"telegram_id": user},
+                    auth=True,
+                )
+            if result is not None:
+                self.sessions.pop(user, None)
+                self.send(user, "Вы вышли из учётной записи.", build_login_menu())
+            return
+        if data in {"register", "login"} and not token:
             self.prompt(user, data, PASSWORD_HINT)
             return
-        if not self.get_token(user):
+        if not token:
             self.send(
                 user,
                 "Войдите или создайте учётную запись.",
@@ -165,12 +196,7 @@ class HabitPresenter:
             )
             return
         parts = data.split(":")
-        if data == "logout":
-            result = self.request_api(user, "POST", "/auth/logout")
-            if result is not None:
-                self.sessions.pop(user, None)
-                self.send(user, "Вы вышли из учётной записи.", build_login_menu())
-        elif data in {"today", "all"}:
+        if data in {"today", "all"}:
             self.show_habits(user, include_completed=data == "all")
         elif (
             len(parts) == 2
@@ -270,34 +296,45 @@ class HabitPresenter:
         ):
             return
         user = message.from_user.id
+        token = self.get_token(user)
         pending = self.inputs.get(user)
         secret = pending and pending.action in {"register", "login"}
-        if secret:
+        value = message.text or ""
+        escaped_password = secret and value.startswith("//")
+        command = (
+            None
+            if escaped_password
+            else re.fullmatch(
+                r"(?P<name>/\w{1,32})(?:@(?P<bot>\w+))?(?:\s+(?P<arguments>.*))?",
+                value,
+                re.ASCII | re.DOTALL,
+            )
+        )
+        action = COMMANDS.get(command["name"].lower()) if command else None
+        if secret or (
+            not pending and not token and (not action or command["arguments"])
+        ):
             try:
                 self.bot.delete_message(user, message.message_id)
             except (telebot.apihelper.ApiException, RequestException):
-                # Telegram may refuse deletion. Never echo the message or error details.
                 self.send(
                     user,
-                    "Автоудаление не удалось. Удалите сообщение с паролем вручную.",
+                    "Не удалось удалить сообщение. Если в нём был пароль, удалите его вручную.",
                 )
-        value = message.text or ""
-        if value == "/cancel":
-            self.handle_action(user, "menu")
-            return
-        commands = {
-            "/start": "menu",
-            "/menu": "menu",
-            "/today": "today",
-            "/all": "all",
-            "/add": "add",
-            "/settings": "settings",
-            "/logout": "logout",
-            "/login": "login",
-            "/register": "register",
-        }
-        if not secret and value in commands:
-            self.handle_action(user, commands[value])
+        if command:
+            if (
+                command["bot"]
+                and command["bot"].lower() != self.bot.user.username.lower()
+            ):
+                return
+            if not action or command["arguments"]:
+                self.send(
+                    user,
+                    "Для выбора действий отправьте /menu. Команды вводятся без аргументов.",
+                    build_login_menu() if not pending and not token else None,
+                )
+                return
+            self.handle_action(user, action)
             return
         if pending and pending.expires <= monotonic():
             self.inputs.pop(user, None)
@@ -308,7 +345,14 @@ class HabitPresenter:
             )
             return
         if secret:
-            self.authenticate_user(user, pending, value)
+            if value.startswith("/") and not escaped_password:
+                self.send(
+                    user, "Если пароль начинается с /, добавьте ещё один / в начале."
+                )
+                return
+            self.authenticate_user(
+                user, pending, value[1:] if escaped_password else value
+            )
             return
         if not pending or not self.get_token(user):
             self.handle_action(user, "menu")
