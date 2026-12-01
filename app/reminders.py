@@ -2,10 +2,11 @@ import logging
 import os
 import time
 from datetime import UTC, date, datetime
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from requests import RequestException
-from sqlalchemy import BigInteger, Date, ForeignKey, select
+from sqlalchemy import BigInteger, Date, ForeignKey, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from telebot import TeleBot, types
@@ -17,6 +18,8 @@ from app.habits.service import list_habit_rows
 
 logger = logging.getLogger(__name__)
 
+CLAIM_SECONDS = 120
+
 
 class ReminderDelivery(Base):
     __tablename__ = "reminder_deliveries"
@@ -26,15 +29,19 @@ class ReminderDelivery(Base):
     )
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     retry_after: Mapped[int] = mapped_column(BigInteger, default=0)
+    claim_id: Mapped[UUID | None] = mapped_column()
     finished: Mapped[bool] = mapped_column(default=False)
 
 
-def send_daily_reminder(
-    session: Session, user_id: int, bot: TeleBot, now: datetime
-) -> None:
+def claim_delivery(
+    session: Session, user_id: int, now: datetime
+) -> tuple[date, UUID, list[dict]] | None:
     # Занятый профиль обработает владелец блокировки или следующий цикл
     user = session.scalar(
-        select(User).where(User.id == user_id).with_for_update(skip_locked=True)
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )
     if user is None:
         return
@@ -42,7 +49,9 @@ def send_daily_reminder(
     if local_now.time() < user.reminder_time:
         return
     day = local_now.date()
-    delivery = session.get(ReminderDelivery, (user.id, day))
+    delivery = session.get(
+        ReminderDelivery, (user.id, day), with_for_update=True, populate_existing=True
+    )
     timestamp = int(now.timestamp())
     if delivery and delivery.finished:
         return
@@ -54,14 +63,33 @@ def send_daily_reminder(
     )
     if session.scalar(select(active_delay.exists())):
         return
-    daily_habits = list_habit_rows(session, user, day)
-    pending = [habit for habit in daily_habits if habit["completed"] is None]
+    pending = [
+        habit
+        for habit in list_habit_rows(session, user, day)
+        if habit["completed"] is None
+    ]
     if not pending:
-        return
+        return None
     if delivery is None:
         delivery = ReminderDelivery(user_id=user.id, day=day)
         session.add(delivery)
+    # Поздний ответ по старой дате уже не должен менять срок следующей попытки
+    session.execute(
+        update(ReminderDelivery)
+        .where(
+            ReminderDelivery.user_id == user_id,
+            ReminderDelivery.day != day,
+            ReminderDelivery.claim_id.is_not(None),
+        )
+        .values(claim_id=None)
+    )
+    claim_id = uuid4()
+    delivery.claim_id = claim_id
+    delivery.retry_after = timestamp + CLAIM_SECONDS
+    return day, claim_id, pending
 
+
+def reminder_payload(user: User, day: date, pending: list[dict], timestamp: int):
     keyboard = types.InlineKeyboardMarkup()
     message = "Пора отметить привычки."
     if user.token_digest and (user.token_expires_at or 0) > timestamp:
@@ -79,18 +107,62 @@ def send_daily_reminder(
             lines.append("Остальные привычки доступны в списке на сегодня.")
         message = "\n".join(lines)
     keyboard.add(types.InlineKeyboardButton("Сегодня", callback_data="today"))
-    try:
-        bot.send_message(user.telegram_id, message, reply_markup=keyboard, timeout=10)
-    except ApiTelegramException as error:
-        delivery.finished = error.error_code == 403
-        parameters = error.result_json.get("parameters", {})
-        delivery.retry_after = timestamp + max(300, parameters.get("retry_after", 0))
-        logger.warning("Telegram reminder returned HTTP %s", error.error_code)
-    except (ApiException, RequestException):
-        delivery.retry_after = timestamp + 300
-        logger.warning("Reminder delivery temporarily unavailable")
-    else:
-        delivery.finished = True
+    return user.telegram_id, message, keyboard
+
+
+def send_daily_reminder(
+    session: Session, user_id: int, bot: TeleBot, now: datetime
+) -> None:
+    started = time.monotonic()
+    claim = claim_delivery(session, user_id, now)
+    session.commit()
+    if claim is None:
+        return
+    day, claim_id, pending = claim
+    owned = (
+        ReminderDelivery.user_id == user_id,
+        ReminderDelivery.day == day,
+        ReminderDelivery.claim_id == claim_id,
+    )
+    # После фиксации задания профиль и серверный сеанс могли измениться
+    user = session.scalar(
+        select(User)
+        .join(ReminderDelivery)
+        .where(*owned)
+        .execution_options(populate_existing=True)
+    )
+    timestamp = int(now.timestamp() + (time.monotonic() - started))
+    payload = None
+    if user is not None:
+        local_now = datetime.fromtimestamp(timestamp, ZoneInfo(user.timezone))
+        if local_now.date() == day and local_now.time() >= user.reminder_time:
+            payload = reminder_payload(user, day, pending, timestamp)
+    session.commit()
+
+    finished = False
+    retry_delay = 0
+    if payload and time.monotonic() - started < CLAIM_SECONDS:
+        chat_id, message, keyboard = payload
+        try:
+            bot.send_message(chat_id, message, reply_markup=keyboard, timeout=10)
+        except ApiTelegramException as error:
+            finished = error.error_code == 403
+            parameters = error.result_json.get("parameters", {})
+            retry_delay = max(300, parameters.get("retry_after", 0))
+            logger.warning("Telegram reminder returned HTTP %s", error.error_code)
+        except (ApiException, RequestException):
+            retry_delay = 300
+            logger.warning("Reminder delivery temporarily unavailable")
+        else:
+            finished = True
+    retry_after = 0
+    if retry_delay:
+        retry_after = int(now.timestamp() + (time.monotonic() - started)) + retry_delay
+    session.execute(
+        update(ReminderDelivery)
+        .where(*owned)
+        .values(finished=finished, retry_after=retry_after, claim_id=None)
+    )
     session.commit()
 
 
