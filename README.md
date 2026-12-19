@@ -1,5 +1,8 @@
 # Трекер привычек в Telegram
 
+[![Tests](https://github.com/vladsu-dev/habit-tracker-bot/actions/workflows/tests.yml/badge.svg)](https://github.com/vladsu-dev/habit-tracker-bot/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Личный чат с ботом позволяет планировать ежедневные привычки, отмечать результат и получать напоминания. FastAPI проверяет владельца при каждом обращении к привычке.
 
 Стек: Python 3.13, Poetry, FastAPI, pyTelegramBotAPI, SQLAlchemy 2, Alembic, PostgreSQL 18 и Docker Compose.
@@ -82,3 +85,7 @@ poetry run pytest -q
 ```
 
 Приложение и Alembic используют `DATABASE_URL`. Тесты подключаются к PostgreSQL только через `TEST_DATABASE_URL`. В Compose проверка `/health` обращается к базе и возвращает HTTP 503 при ошибке соединения.
+
+## Лицензия
+
+[MIT](LICENSE) © 2026 Владислав Субарев.
